@@ -10,9 +10,6 @@ build() {
     add_module 'efivarfs?'
 
     if declare -F add_systemd_unit >/dev/null; then
-        if ! in_array --reboot "${args[@]}"; then
-            args+=(--reboot systemd)
-        fi
         printf 'YUKIBOOT_ARGS=%s\n' "${args[*]}" | add_file - /etc/yukiboot.env 644
         add_systemd_unit yukiboot.service
         add_symlink /usr/lib/systemd/system/sysinit.target.wants/yukiboot.service \

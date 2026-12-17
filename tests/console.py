@@ -40,26 +40,25 @@ def vm():
                 proc.terminate()
 
 
-prompt = b"Type a number or continue in 3 seconds: "
-default_prompt = b"Type a number or continue in 10 seconds: "
+# Ratatui can emit cursor movements instead of spaces between words.
+prompt = b"3s"
+default_prompt = b"10s"
 with vm() as (expect, send):
     expect(b"No console check passed")
     expect(b"testdisk=A")
     expect(prompt)
-    send(b"9")
-    assert b"9" not in expect(b"Type a number: ")
+    send(b"?")
     time.sleep(4)
-    send(b"2")
+    send(b"j\x1b[B\r")
     expect(b"testdisk=B")
     expect(default_prompt)
-    for seconds in range(9, 1, -1):
-        expect(f"\rType a number or continue in {seconds} seconds: ".encode())
-    expect(b"\rType a number or continue in 1 second: ")
+    start = time.monotonic()
     expect(b"Continued (0)")
+    assert 9 <= time.monotonic() - start < 15
 
 with vm() as (expect, send):
     expect(b"testdisk=A")
-    expect(b"or boot 2 in 3 seconds: ")
+    expect(prompt)
     expect(b"testdisk=B")
     expect(default_prompt)
     send(b"\r")
@@ -70,9 +69,10 @@ with vm() as (expect, send):
     expect(prompt)
     send(b"0")
     expect(b"Continued (0)")
-    expect(b"Type a number: ")
-    send(b"\r")
+    expect(b"Interface")
+    send(b"\x1b[C")
     expect(b"Manual choice (0)")
+    expect(b"VT redraw passed")
 
 with vm() as (expect, send):
     expect(b"testdisk=A")

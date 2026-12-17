@@ -72,18 +72,18 @@ impl Efi {
             .get(4..)
             .filter(|v| v.len() % 2 == 0)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid BootOrder"))?;
-        let devices = entry::devices();
         let mut entries = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for &pair in order.as_chunks::<2>().0 {
             let id = u16::from_le_bytes(pair);
             if seen.insert(id)
                 && let Some(raw) = self.read(&format!("Boot{id:04X}"))?
-                && let Some(entry) = raw.get(4..).and_then(|v| entry::decode(id, v, &devices))
+                && let Some(entry) = raw.get(4..).and_then(|v| entry::decode(id, v))
             {
                 entries.push(entry);
             }
         }
+        entry::resolve(&mut entries);
         Ok(entries)
     }
 

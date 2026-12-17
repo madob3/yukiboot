@@ -48,13 +48,21 @@ Keep the other hooks your system needs.
   hook, before `sd-encrypt`. The hook enables the service inside the initrd
   automatically.
 
-The package installs `/etc/default/yukiboot` with `--timeout 10`.
-Edit this file to change the whitespace-separated arguments.
-For example, to wait five seconds and use the reboot syscall on either initrd,
+Keep the `block` hook to include storage drivers. Its position relative to
+`yukiboot` does not control when the kernel discovers partitions.
+
+Use ↑/↓ or `k`/`j` to move, Home/End to jump to either end, and Page Up/Down
+to move a page at a time. Press Enter or → to boot the highlighted entry.
+Any key cancels the countdown. Selecting **Continue booting** clears the saved
+choice. Shortcuts: `0` to continue, `1`–`9` for the first nine EFI entries,
+and `f` for the firmware interface when available.
+
+Edit `/etc/default/yukiboot` to configure yukiboot with whitespace-separated arguments.
+For example, to wait five seconds and request an orderly reboot via systemd,
 use the following line.
 
 ```text
---timeout 5 --reboot syscall
+--timeout 5 --reboot systemd
 ```
 
 Run `sudo mkinitcpio -P` to rebuild your images. Repeat after changing
@@ -71,7 +79,13 @@ Substitute the options, add to your init script in the appropriate place:
 
 The default timeout is 10 seconds. Use `--timeout 0` to wait indefinitely for a selection.
 
-The default reboot mode is `syscall`; it merely syncs the disk and issues a `reboot` syscall. `systemd` runs `systemctl reboot`; `reboot` runs the `reboot` binary in PATH, and if PATH doesn't exist, it searches in `/usr/bin:/usr/sbin:/bin:/sbin`.
+Both initrd hooks default to `syscall`. After writing the EFI selection,
+yukiboot calls `sync` and reboots directly without returning control to
+systemd or running shutdown units. Use this early in the initrd, before
+mounting writable filesystems. Other jobs can still run until the kernel
+starts the reboot. The `systemd` mode runs `systemctl reboot`. The `reboot`
+mode runs the `reboot` binary in PATH, falling back to
+`/usr/bin:/usr/sbin:/bin:/sbin` if PATH is unset or empty.
 
 If the console, EFI access or reboot fails, yukiboot reports the error, attempts
 to undo pending changes and exits with status 0 so startup can proceed.
@@ -113,9 +127,10 @@ Override `OVMF` with the directory containing `OVMF_CODE.4m.fd` and
 `systemd-bootx64.efi`.
 
 The automated serial test checks behavior without a console, invalid input,
-the in-place timer, immediate disk selection, persistent defaults, reset with
-Enter or 0, and entry into the OVMF menu. Continuing on disk A opens a second
-menu with `--timeout 0` to test manual selection before poweroff.
+the countdown, keyboard navigation, persistent defaults, reset with `0`,
+and entry into the OVMF menu. Continuing on disk A opens a second
+menu with `--timeout 0` to test manual selection. The VM also checks that
+the paused menu recovers after log output scrolls it off a virtual console.
 
 ## Implementation references
 

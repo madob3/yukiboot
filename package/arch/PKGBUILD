@@ -1,6 +1,6 @@
 pkgname=yukiboot-git
-pkgver=r1.g3bfa1bc
-pkgrel=3
+pkgver=r2.g3b4dce0
+pkgrel=1
 pkgdesc='UEFI boot menu for the Linux initramfs using BootNext'
 arch=('x86_64')
 url='https://github.com/madob3/yukiboot'
@@ -17,7 +17,7 @@ source=("git+$url.git"
         'yukiboot.service')
 sha256sums=('SKIP'
             '965548c45ece02f97239287e2376c25f2e38c1d1301575fb212917b3141d4d89'
-            '2a47e4a30c4a3c5d8983e5e5c7ecd1678abd5badae797f502330fb16525217f2'
+            '0ef83a814ac7efaafae994dc868986a88794a71da97da15d676a21d16ea4b3a2'
             'f7c0af50a5e812e6d0ebfc04bc1a119fc41ef28456989efb43bfca3bee800605'
             '90e2e87b23e179a0c002c5dae8f1bfe83d9373dd6b67869bd5b23622ea96d50b')
 

@@ -1,5 +1,5 @@
 //! Decode EFI_LOAD_OPTION payloads and match hard-drive nodes to Linux partitions.
-use std::{collections::HashMap, fs};
+use std::{collections::HashMap, fs, thread, time::Duration};
 use uefi::proto::device_path::{
     DevicePath,
     media::{HardDrive, PartitionSignature},
@@ -8,11 +8,49 @@ use uefi::proto::device_path::{
 pub struct Entry {
     pub id: u16,
     pub label: String,
+    partuuid: Option<String>,
 }
 
-pub type Devices = HashMap<String, String>;
+type Devices = HashMap<String, String>;
 
-pub fn devices() -> Devices {
+// Coldplug may still be discovering disks when BootOrder is read. Share
+// one retry budget across entries, including stale firmware options.
+pub fn resolve(entries: &mut [Entry]) {
+    let scans = (0..=10).map(|attempt| {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        devices()
+    });
+    resolve_with(entries, scans);
+}
+
+fn resolve_with(entries: &mut [Entry], scans: impl IntoIterator<Item = Devices>) {
+    if entries.iter().all(|e| e.partuuid.is_none()) {
+        return;
+    }
+    let mut devices = Devices::new();
+    for scan in scans {
+        devices = scan;
+        if entries
+            .iter()
+            .filter_map(|e| e.partuuid.as_ref())
+            .all(|id| devices.contains_key(id))
+        {
+            break;
+        }
+    }
+    for entry in entries {
+        if let Some(id) = entry.partuuid.take() {
+            match devices.get(&id) {
+                Some(name) => entry.label.push_str(&format!(" (/dev/{name})")),
+                None => entry.label.push_str(&format!(" (PARTUUID={id})")),
+            }
+        }
+    }
+}
+
+fn devices() -> Devices {
     let mut devices = Devices::new();
     // Newer kernels expose PARTUUID directly, even before udev starts.
     for block in directory("/sys/class/block") {
@@ -51,7 +89,7 @@ fn directory(path: &str) -> impl Iterator<Item = fs::DirEntry> {
  *     // UINT8 OptionalData[];
  * } EFI_LOAD_OPTION;
  */
-pub fn decode(id: u16, data: &[u8], devices: &Devices) -> Option<Entry> {
+pub fn decode(id: u16, data: &[u8]) -> Option<Entry> {
     // Attributes bitmasks
     const ACTIVE: u32 = 1;
     const HIDDEN: u32 = 8;
@@ -88,10 +126,11 @@ pub fn decode(id: u16, data: &[u8], devices: &Devices) -> Option<Entry> {
     // Times two because this is a byte offset, whereas label_end is in UTF-16 units
     let path_start = 6 + (label_end + 1) * 2;
     let path = data.get(path_start..path_start + path_len)?;
-    if let Some(device) = partition(path).and_then(|uuid| devices.get(&uuid)) {
-        label = format!("{label} (/dev/{device})");
-    }
-    Some(Entry { id, label })
+    Some(Entry {
+        id,
+        label,
+        partuuid: partition(path),
+    })
 }
 
 fn partition(path: &[u8]) -> Option<String> {
@@ -126,14 +165,13 @@ mod tests {
 
     #[test]
     fn description_and_bounds() {
-        let devices = Devices::new();
         let data = option(1, &[0x7f, 0xff, 4, 0]);
-        assert_eq!(decode(0, &data, &devices).unwrap().label, "雪");
+        assert_eq!(decode(0, &data).unwrap().label, "雪");
         for end in 0..data.len() {
-            assert!(decode(0, &data[..end], &devices).is_none());
+            assert!(decode(0, &data[..end]).is_none());
         }
-        assert!(decode(0, &option(0, &[]), &devices).is_none());
-        assert!(decode(0, &option(9, &[]), &devices).is_none());
+        assert!(decode(0, &option(0, &[])).is_none());
+        assert!(decode(0, &option(9, &[])).is_none());
     }
 
     #[test]
@@ -147,13 +185,15 @@ mod tests {
             "nvme1n1p1".into(),
         )]);
         let path = ended(&[&[1, 1, 6, 0, 0, 0][..], &node].concat());
-        assert_eq!(
-            decode(7, &option(1, &path), &devices).unwrap().label,
-            "雪 (/dev/nvme1n1p1)"
-        );
+        let mut entries = [decode(7, &option(1, &path)).unwrap()];
+        resolve_with(&mut entries, [Devices::new(), devices]);
+        assert_eq!(entries[0].label, "雪 (/dev/nvme1n1p1)");
         node[41] = 1;
         assert!(partition(&node).is_none());
         assert_eq!(partition(&ended(&node)).as_deref(), Some("03020100-0a"));
+        let mut missing = [decode(8, &option(1, &ended(&node))).unwrap()];
+        resolve_with(&mut missing, [Devices::new()]);
+        assert_eq!(missing[0].label, "雪 (PARTUUID=03020100-0a)");
         node[2] = 0;
         assert!(partition(&ended(&node)).is_none());
     }

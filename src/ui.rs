@@ -1,8 +1,15 @@
-//! Console interaction. Entry indices are menu positions, never EFI IDs.
-use std::io::{self, Error, IsTerminal, Write};
+//! Console boot menu. Entry indices are menu positions, never EFI IDs.
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
-const KEYS: &[u8] = b"123456789abcdeghijklmnopqrstuvwxyz";
+use ratatui::backend::TermionBackend;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::termion::{self, clear, cursor, event::Key, raw::IntoRawMode, screen};
+use ratatui::text::Line;
+use ratatui::widgets::{List, ListState};
+use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Choice {
@@ -12,16 +19,190 @@ pub enum Choice {
     Firmware,
 }
 
-fn choice(key: u8, count: usize, firmware: bool) -> Option<Choice> {
-    match key {
-        b'0' | b'\r' | b'\n' => Some(Choice::Reset),
-        b'f' if firmware => Some(Choice::Firmware),
-        _ => KEYS
+struct Menu<'a> {
+    items: Vec<(&'a str, Choice)>,
+    state: ListState,
+    width: u16,
+}
+
+impl<'a> Menu<'a> {
+    fn new(labels: &[&'a str], default: Option<usize>, firmware: bool) -> Self {
+        let mut items = vec![("Continue booting", Choice::Reset)];
+        items.extend(
+            labels
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (s, Choice::Entry(i))),
+        );
+        if firmware {
+            items.push(("Reboot Into Firmware Interface", Choice::Firmware));
+        }
+        let selected = default.filter(|&i| i < labels.len()).map_or(0, |i| i + 1);
+        let width = items
             .iter()
-            .take(count)
-            .position(|&k| k == key)
-            .map(Choice::Entry),
+            .map(|(s, _)| Line::from(*s).width())
+            .max()
+            .unwrap_or(0);
+        Self {
+            items,
+            state: ListState::default().with_selected(Some(selected)),
+            width: u16::try_from(width + 6).unwrap_or(u16::MAX),
+        }
     }
+
+    fn selected(&self) -> Choice {
+        self.items[self.state.selected().unwrap_or(0)].1
+    }
+
+    fn timeout(&self) -> Choice {
+        // Only an explicit selection of Continue clears the saved default.
+        match self.selected() {
+            Choice::Reset => Choice::Continue,
+            choice => choice,
+        }
+    }
+
+    fn key(&mut self, key: Key, page: usize) -> Option<Choice> {
+        use Key::*;
+        let index = self.state.selected().unwrap_or(0);
+        let last = self.items.len() - 1;
+        let next = match key {
+            Up | Char('k') => index.saturating_sub(1),
+            Down | Char('j') => (index + 1).min(last),
+            PageUp => index.saturating_sub(page),
+            PageDown => (index + page).min(last),
+            Home => 0,
+            End => last,
+            Char('\n') | Right => return Some(self.selected()),
+            Char('0') => return Some(Choice::Reset),
+            Char(n @ '1'..='9') => {
+                let choice = self.items.get(n as usize - '0' as usize)?.1;
+                return matches!(choice, Choice::Entry(_)).then_some(choice);
+            }
+            Char('f') | F(2 | 10) | Delete if self.items[last].1 == Choice::Firmware => {
+                return Some(Choice::Firmware);
+            }
+            _ => return None,
+        };
+        self.state.select(Some(next));
+        None
+    }
+
+    fn draw(&mut self, frame: &mut Frame, remaining: Option<u64>) -> usize {
+        let area = frame.area();
+        // Reserve the footer even after cancellation so the selection stays put.
+        let footer = if area.height >= 3 { 2 } else { 0 };
+        let rows = self.items.len().min((area.height - footer) as usize) as u16;
+        let width = self.width.min(area.width);
+        let x = area.x + (area.width - width) / 2;
+        let y = area.y + (area.height - rows - footer) / 2;
+        let list = List::new(self.items.iter().map(|(s, _)| Line::from(*s).centered()))
+            .highlight_style(Style::new().reversed());
+        frame.render_stateful_widget(list, Rect::new(x, y, width, rows), &mut self.state);
+        if footer != 0
+            && let Some(seconds) = remaining
+        {
+            let rule = width.saturating_add(6).min(area.width);
+            let left = area.x + (area.width - rule) / 2;
+            frame.render_widget(
+                Line::from("─".repeat(rule.into())),
+                Rect::new(left, y + rows, rule, 1),
+            );
+            frame.render_widget(
+                Line::from(format!("Boot in {seconds}s")).centered(),
+                Rect::new(left, y + rows + 1, rule, 1),
+            );
+        }
+        rows.into()
+    }
+}
+
+struct Console;
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        let mut out = io::stdout().lock();
+        let _ = write!(
+            out,
+            "{}{}{}{}",
+            clear::All,
+            cursor::Goto(1, 1),
+            screen::ToMainScreen,
+            cursor::Show
+        );
+        let _ = out.flush();
+    }
+}
+
+// Serial reads can split an escape sequence. Keep partial keys across polls
+// without letting a blocking input iterator stall the VT refresh timer.
+#[derive(Default)]
+struct Decoder {
+    escape: Vec<u8>,
+}
+
+impl Decoder {
+    fn push(&mut self, byte: u8) -> Option<Key> {
+        if byte == 0x1b {
+            self.escape.clear();
+            self.escape.push(byte);
+            return None;
+        }
+        if self.escape.is_empty() {
+            return Some(Key::Char(if byte == b'\r' { '\n' } else { byte as char }));
+        }
+        if self.escape.len() < 8 {
+            self.escape.push(byte);
+        }
+        if matches!(&self.escape[1..], b"[" | b"O" | b"[[") || (0x20..=0x3f).contains(&byte) {
+            return None;
+        }
+        let key = match &self.escape[1..] {
+            b"[A" | b"OA" => Some(Key::Up),
+            b"[B" | b"OB" => Some(Key::Down),
+            b"[C" | b"OC" => Some(Key::Right),
+            b"[H" | b"OH" | b"[1~" | b"[7~" => Some(Key::Home),
+            b"[F" | b"OF" | b"[4~" | b"[8~" => Some(Key::End),
+            b"[5~" => Some(Key::PageUp),
+            b"[6~" => Some(Key::PageDown),
+            b"[3~" => Some(Key::Delete),
+            b"OQ" | b"[[B" | b"[12~" => Some(Key::F(2)),
+            b"[21~" => Some(Key::F(10)),
+            _ => None,
+        };
+        self.escape.clear();
+        key
+    }
+}
+
+// Poll stdin directly: initrd processes may not have a controlling /dev/tty.
+fn readable(wait: Duration) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = wait.as_nanos().div_ceil(1_000_000) as i32;
+    match unsafe { libc::poll(&mut fd, 1, ms) } {
+        -1 => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        0 => Ok(false),
+        _ if fd.revents & libc::POLLIN != 0 => Ok(true),
+        _ => Err(io::Error::other("console disconnected")),
+    }
+}
+
+// Kernel and initrd messages can scroll a Linux VT behind Ratatui's back.
+fn text_console() -> bool {
+    const KDGETMODE: libc::c_ulong = 0x4b3b;
+    let mut mode: libc::c_int = -1;
+    unsafe { libc::ioctl(1, KDGETMODE as _, &raw mut mode) == 0 && mode == 0 }
 }
 
 pub fn prompt(
@@ -30,176 +211,135 @@ pub fn prompt(
     firmware: bool,
     seconds: u32,
 ) -> io::Result<Choice> {
-    if !io::stdout().is_terminal() {
-        return Err(Error::other("no output console"));
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other("no interactive console"));
     }
-    let _terminal = Terminal::enter()?;
-    let mut out = io::stdout().lock();
-    let default = default.filter(|&i| i < labels.len().min(KEYS.len()));
-    writeln!(
-        out,
-        "yukiboot  v{}\n---\n0. <Enter> Continue booting\n",
-        env!("CARGO_PKG_VERSION")
-    )?;
-    for (key, label) in KEYS.iter().zip(labels) {
-        writeln!(out, "{}. {label}", *key as char)?;
-    }
-    if labels.len() > KEYS.len() {
-        writeln!(out, "Only the first {} entries are shown.", KEYS.len())?;
-    }
-    if firmware {
-        writeln!(out, "\nf. UEFI Firmware")?;
-    }
-    writeln!(out, "---")?;
-    let action = default.map_or_else(
-        || "continue".to_owned(),
-        |i| format!("boot {}", KEYS[i] as char),
-    );
-    let what = if labels.len() <= 9 {
-        "a number"
-    } else {
-        "a key"
+    // Use an unbuffered handle so poll sees every pending keystroke.
+    let mut input =
+        std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?).into_raw_mode()?;
+    let mut out = io::stdout();
+    let _console = Console;
+    write!(out, "{}{}", screen::ToAlternateScreen, clear::All)?;
+    // Serial consoles in the initrd often report a zero-sized window.
+    let viewport = match termion::terminal_size()? {
+        (0, _) | (_, 0) => Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+        _ => Viewport::Fullscreen,
     };
-    let deadline = Instant::now() + Duration::from_secs(seconds.into());
-    let mut paused = seconds == 0;
-    let mut escape = Escape::None;
-    let mut previous = String::new();
-    let selected = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if !paused && left.is_zero() {
-            break default.map_or(Choice::Continue, Choice::Entry);
-        }
-        let ms = left.as_nanos().div_ceil(1_000_000);
-        let remaining = ms.div_ceil(1000);
-        let (line, wait) = if paused {
-            (format!("Type {what}: "), -1)
+    let mut terminal =
+        Terminal::with_options(TermionBackend::new(&mut out), TerminalOptions { viewport })?;
+    let repair = text_console();
+    let mut bytes = [0; 128];
+    let mut decoder = Decoder::default();
+    let mut menu = Menu::new(labels, default, firmware);
+    let mut deadline = (seconds != 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
+    loop {
+        let (remaining, tick) = if let Some(end) = deadline {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(menu.timeout());
+            }
+            let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+            (Some(seconds), Some(end - Duration::from_secs(seconds - 1)))
         } else {
-            let unit = if remaining == 1 { "second" } else { "seconds" };
-            (
-                format!("Type {what} or {action} in {remaining} {unit}: "),
-                ((ms - 1) % 1000 + 1) as i32,
-            )
+            (None, None)
         };
-        if previous != line {
-            write!(out, "\r{line:width$}", width = previous.len())?;
-            out.flush()?;
-            previous = line;
-        }
+        let mut page = 0;
+        terminal.draw(|frame| page = menu.draw(frame, remaining))?;
+        // Termion has no resize events. Redraw periodically to pick up size changes.
+        let refresh = Duration::from_millis(250);
+        let wait = tick.map_or(refresh, |t| {
+            t.saturating_duration_since(Instant::now()).min(refresh)
+        });
         if !readable(wait)? {
+            // A standalone Escape must not swallow the next keystroke.
+            decoder.escape.clear();
+            if repair {
+                // Resize also invalidates the back buffer, without clear()'s
+                // cursor query (Termion opens /dev/tty, absent in the initrd).
+                terminal.resize(terminal.size()?.into())?;
+            }
             continue;
         }
-        // A buffered reader could hide the next keystroke from poll().
-        let mut key = 0u8;
-        match unsafe { libc::read(0, (&raw mut key).cast(), 1) } {
-            -1 => return Err(Error::last_os_error()),
-            0 => return Err(Error::other("console disconnected")),
-            _ => {}
+        let n = input.read(&mut bytes)?;
+        if n == 0 {
+            return Err(io::Error::other("console disconnected"));
         }
-        if !escape.consume(key)
-            && let Some(selected) = choice(key, labels.len(), firmware)
-        {
-            break selected;
-        }
-        paused = true;
-    };
-    writeln!(out)?;
-    Ok(selected)
-}
-
-enum Escape {
-    None,
-    Start,
-    Sequence,
-}
-
-impl Escape {
-    // Don't treat the digits in terminal function-key sequences as selections.
-    fn consume(&mut self, byte: u8) -> bool {
-        *self = match (&self, byte) {
-            (_, 0x1b) => Self::Start,
-            (Self::Start, b'[' | b'O') => Self::Sequence,
-            (Self::Sequence, 0x20..=0x3f) => Self::Sequence,
-            (Self::Sequence, _) => Self::None,
-            _ => {
-                *self = Self::None;
-                return false;
+        deadline = None;
+        for &byte in &bytes[..n] {
+            if let Some(key) = decoder.push(byte)
+                && let Some(choice) = menu.key(key, page)
+            {
+                return Ok(choice);
             }
-        };
-        true
-    }
-}
-
-fn readable(timeout: i32) -> io::Result<bool> {
-    let mut fd = libc::pollfd {
-        fd: 0,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    match unsafe { libc::poll(&mut fd, 1, timeout) } {
-        -1 => {
-            let e = Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(e)
-            }
-        }
-        0 => Ok(false),
-        _ if fd.revents & libc::POLLIN != 0 => Ok(true),
-        _ => Err(Error::other("console disconnected")),
-    }
-}
-
-struct Terminal(libc::termios);
-
-impl Terminal {
-    fn enter() -> io::Result<Self> {
-        let mut original = std::mem::MaybeUninit::uninit();
-        if unsafe { libc::tcgetattr(0, original.as_mut_ptr()) } != 0 {
-            return Err(Error::last_os_error());
-        }
-        let original = unsafe { original.assume_init() };
-        let mut mode = original;
-        unsafe { libc::cfmakeraw(&mut mode) };
-        mode.c_oflag = original.c_oflag;
-        if unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &mode) } != 0 {
-            return Err(Error::last_os_error());
-        }
-        Ok(Self(original))
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(0, libc::TCSAFLUSH, &self.0);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Choice, Decoder, Key::*, Menu, Terminal};
+    use ratatui::backend::TestBackend;
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 
     #[test]
-    fn shortcuts() {
-        assert_eq!(choice(b'9', 8, true), None);
-        assert_eq!(choice(b'9', 9, true), Some(Choice::Entry(8)));
-        assert_eq!(choice(b'a', 10, true), Some(Choice::Entry(9)));
-        assert_eq!(choice(b'f', 30, false), None);
-        assert_eq!(choice(b'f', 30, true), Some(Choice::Firmware));
-        assert_eq!(choice(b'g', 30, true), Some(Choice::Entry(14)));
-        for &key in b"0\r\n" {
-            assert_eq!(choice(key, 0, false), Some(Choice::Reset));
+    fn decode_serial_keys_across_reads() {
+        let mut decoder = Decoder::default();
+        let mut keys = Vec::new();
+        for chunk in [b"j\x1b[".as_slice(), b"B\x1b[1", b"5~\x1b[6~\r"] {
+            keys.extend(chunk.iter().filter_map(|&byte| decoder.push(byte)));
         }
+        assert_eq!(keys, [Char('j'), Down, PageDown, Char('\n')]);
     }
 
     #[test]
-    fn skip_terminal_sequences() {
-        let mut escape = Escape::None;
-        for &key in b"\x1b[15~\x1b[1;2A\x1bOP" {
-            assert!(escape.consume(key));
+    fn timeout_and_explicit_continue_are_distinct() {
+        let mut menu = Menu::new(&[], Some(0), false);
+        assert_eq!(menu.timeout(), Choice::Continue);
+        assert_eq!(menu.key(Char('\n'), 1), Some(Choice::Reset));
+        assert_eq!(menu.key(Char('f'), 1), None);
+        let mut menu = Menu::new(&["Linux"], Some(0), true);
+        assert_eq!(menu.timeout(), Choice::Entry(0));
+        assert_eq!(menu.key(Char('2'), 3), None);
+        assert_eq!(menu.key(Char('f'), 3), Some(Choice::Firmware));
+    }
+
+    #[test]
+    fn navigate_beyond_the_old_shortcut_limit() {
+        let mut menu = Menu::new(&["Linux"; 50], Some(45), true);
+        for key in [Down, Char('j'), Up, Char('k')] {
+            assert_eq!(menu.key(key, 5), None);
         }
-        assert!(!escape.consume(b'1'));
+        assert_eq!(menu.key(Right, 5), Some(Choice::Entry(45)));
+        menu.key(PageDown, 5);
+        assert_eq!(menu.selected(), Choice::Firmware);
+        menu.key(PageUp, 5);
+        assert_eq!(menu.selected(), Choice::Entry(45));
+        menu.key(Home, 5);
+        assert_eq!(menu.selected(), Choice::Reset);
+        menu.key(End, 5);
+        assert_eq!(menu.key(Char('\n'), 5), Some(Choice::Firmware));
+    }
+
+    #[test]
+    fn centered_menu_and_countdown() {
+        let mut menu = Menu::new(&["Arch Linux"], Some(0), false);
+        let mut terminal = Terminal::new(TestBackend::new(32, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                menu.draw(frame, Some(10));
+            })
+            .unwrap();
+        let mut expected = Buffer::with_lines([
+            "                                ",
+            "                                ",
+            "        Continue booting        ",
+            "           Arch Linux           ",
+            "  ────────────────────────────  ",
+            "          Boot in 10s           ",
+            "                                ",
+            "                                ",
+        ]);
+        expected.set_style(Rect::new(5, 3, 22, 1), Style::new().reversed());
+        terminal.backend().assert_buffer(&expected);
     }
 }

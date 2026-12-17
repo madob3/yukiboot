@@ -30,7 +30,20 @@ case "$(cat /proc/cmdline)" in
 esac
 echo "Continued ($?)"
 case "$(cat /proc/cmdline)" in
-    *testdisk=A*) /yukiboot --timeout 0; echo "Manual choice ($?)" ;;
+    *testdisk=A*)
+        /yukiboot --timeout 0
+        echo "Manual choice ($?)"
+        # Scroll the paused menu off a Linux VT and inspect the screen buffer.
+        /yukiboot --timeout 0 </dev/tty1 >/dev/tty1 &
+        pid=$!
+        sleep 1
+        yes "boot log" | head -n 100 >/dev/tty1
+        sleep 1
+        if grep -q 'Continue booting' /dev/vcs1 && grep -q 'Reboot Into Firmware Interface' /dev/vcs1; then
+            echo "VT redraw passed"
+        fi
+        kill "$pid"
+        ;;
 esac
 poweroff -f
 INIT
