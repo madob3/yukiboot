@@ -1,0 +1,14 @@
+[package]
+name = "yukiboot"
+version = "0.0.1"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+uefi = { version = "0.42.0", default-features = false }
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"
