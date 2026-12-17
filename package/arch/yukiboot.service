@@ -1,0 +1,19 @@
+[Unit]
+Description=Show the yukiboot UEFI boot menu
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+ConditionPathExists=/sys/firmware/efi
+After=systemd-udev-trigger.service systemd-vconsole-setup.service
+Before=systemd-ask-password-console.path systemd-hibernate-resume.service sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStartPre=-/usr/bin/modprobe -q efivarfs
+EnvironmentFile=/etc/yukiboot.env
+ExecStart=/usr/bin/yukiboot $YUKIBOOT_ARGS
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

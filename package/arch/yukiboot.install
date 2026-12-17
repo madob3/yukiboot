@@ -1,0 +1,35 @@
+#!/usr/bin/bash
+
+build() {
+    local -a args=()
+    if [[ -f /etc/default/yukiboot ]]; then
+        # Read all lines as whitespace-separated arguments. EOF is expected.
+        read -r -d '' -a args < /etc/default/yukiboot || true
+    fi
+
+    add_module 'efivarfs?'
+
+    if declare -F add_systemd_unit >/dev/null; then
+        if ! in_array --reboot "${args[@]}"; then
+            args+=(--reboot systemd)
+        fi
+        printf 'YUKIBOOT_ARGS=%s\n' "${args[*]}" | add_file - /etc/yukiboot.env 644
+        add_systemd_unit yukiboot.service
+        add_symlink /usr/lib/systemd/system/sysinit.target.wants/yukiboot.service \
+            ../yukiboot.service
+    else
+        if (( ${#args[@]} )); then
+            printf '%s\n' "${args[@]}" | add_file - /etc/yukiboot.args 644
+        fi
+        add_binary /usr/bin/yukiboot
+        add_runscript
+    fi
+}
+
+help() {
+    cat <<EOF_HELP
+Show the yukiboot UEFI boot menu on the initrd console. Place this hook
+after udev or systemd and keyboard, before encrypt, sd-encrypt or resume.
+Set optional arguments in /etc/default/yukiboot, e.g. --timeout 5.
+EOF_HELP
+}

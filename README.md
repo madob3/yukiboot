@@ -29,6 +29,37 @@ yukiboot takes it one step further: it runs in Linux userland, so you can use a 
 
 ## Use
 
+### Arch Linux with mkinitcpio
+
+Build and install `yukiboot-git` from the repository root as a regular user.
+The package builds the latest upstream Git revision.
+
+```sh
+cd package/arch
+makepkg -si
+```
+
+Add `yukiboot` to the existing `HOOKS` array in `/etc/mkinitcpio.conf`.
+Keep the other hooks your system needs.
+
+- **BusyBox** — place it after `udev`, `keyboard` and any `keymap` hook,
+  before `encrypt` or `resume`.
+- **systemd** — place it after `systemd`, `keyboard` and any `sd-vconsole`
+  hook, before `sd-encrypt`. The hook enables the service inside the initrd
+  automatically.
+
+The package installs `/etc/default/yukiboot` with `--timeout 10`.
+Edit this file to change the whitespace-separated arguments.
+For example, to wait five seconds and use the reboot syscall on either initrd,
+use the following line.
+
+```text
+--timeout 5 --reboot syscall
+```
+
+Run `sudo mkinitcpio -P` to rebuild your images. Repeat after changing
+`/etc/default/yukiboot` or upgrading `yukiboot-git`.
+
 ### Other
 
 Follow [Develop/Build](#build) to build and copy yukiboot to your initrd.
@@ -39,6 +70,9 @@ Substitute the options, add to your init script in the appropriate place:
 ```
 
 The default timeout is 10 seconds. Use `--timeout 0` to wait indefinitely for a selection.
+
+The default reboot mode is `syscall`; it merely syncs the disk and issues a `reboot` syscall. `systemd` runs `systemctl reboot`; `reboot` runs the `reboot` binary in PATH, and if PATH doesn't exist, it searches in `/usr/bin:/usr/sbin:/bin:/sbin`.
+
 If the console, EFI access or reboot fails, yukiboot reports the error, attempts
 to undo pending changes and exits with status 0 so startup can proceed.
 

@@ -1,0 +1,14 @@
+#!/usr/bin/ash
+
+run_hook() {
+    [ -d /sys/firmware/efi ] || return 0
+    modprobe -q efivarfs
+    local arg
+    set --
+    if [ -f /etc/yukiboot.args ]; then
+        while IFS= read -r arg; do
+            set -- "$@" "$arg"
+        done < /etc/yukiboot.args
+    fi
+    /usr/bin/yukiboot "$@" </dev/console >/dev/console 2>&1
+}

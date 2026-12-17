@@ -1,0 +1,45 @@
+pkgname=yukiboot-git
+pkgver=r1.g3bfa1bc
+pkgrel=3
+pkgdesc='UEFI boot menu for the Linux initramfs using BootNext'
+arch=('x86_64')
+url='https://github.com/madob3/yukiboot'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'libgcc' 'mkinitcpio')
+makedepends=('cargo' 'git')
+provides=("yukiboot=$pkgver")
+conflicts=('yukiboot')
+backup=('etc/default/yukiboot')
+source=("git+$url.git"
+        'yukiboot.default'
+        'yukiboot.install'
+        'yukiboot.hook'
+        'yukiboot.service')
+sha256sums=('SKIP'
+            '965548c45ece02f97239287e2376c25f2e38c1d1301575fb212917b3141d4d89'
+            '2a47e4a30c4a3c5d8983e5e5c7ecd1678abd5badae797f502330fb16525217f2'
+            'f7c0af50a5e812e6d0ebfc04bc1a119fc41ef28456989efb43bfca3bee800605'
+            '90e2e87b23e179a0c002c5dae8f1bfe83d9373dd6b67869bd5b23622ea96d50b')
+
+pkgver() {
+    cd yukiboot
+    printf 'r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd yukiboot
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd yukiboot
+    cargo build --frozen --release
+}
+
+package() {
+    install -Dm644 yukiboot.default "$pkgdir/etc/default/yukiboot"
+    install -Dm755 yukiboot/target/release/yukiboot "$pkgdir/usr/bin/yukiboot"
+    install -Dm644 yukiboot.install "$pkgdir/usr/lib/initcpio/install/yukiboot"
+    install -Dm644 yukiboot.hook "$pkgdir/usr/lib/initcpio/hooks/yukiboot"
+    install -Dm644 yukiboot.service -t "$pkgdir/usr/lib/systemd/system"
+}
