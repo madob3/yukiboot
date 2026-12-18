@@ -50,7 +50,8 @@ with vm() as (expect, send):
     send(b"?")
     time.sleep(4)
     send(b"j\x1b[B\r")
-    expect(b"testdisk=B")
+    reboot_output = expect(b"testdisk=B")
+    assert b"\x1b[?1049l" not in reboot_output
     expect(default_prompt)
     start = time.monotonic()
     expect(b"Continued (0)")
@@ -68,7 +69,8 @@ with vm() as (expect, send):
     expect(b"testdisk=A")
     expect(prompt)
     send(b"0")
-    expect(b"Continued (0)")
+    continue_output = expect(b"Continued (0)")
+    assert b"\x1b[?1049l" in continue_output
     expect(b"Interface")
     send(b"\x1b[C")
     expect(b"Manual choice (0)")

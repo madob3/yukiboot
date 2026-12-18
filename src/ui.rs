@@ -117,10 +117,21 @@ impl<'a> Menu<'a> {
     }
 }
 
-struct Console;
+pub struct Console {
+    restore: bool,
+}
+
+impl Console {
+    pub fn keep_screen(mut self) {
+        self.restore = false;
+    }
+}
 
 impl Drop for Console {
     fn drop(&mut self) {
+        if !self.restore {
+            return;
+        }
         let mut out = io::stdout().lock();
         let _ = write!(
             out,
@@ -210,7 +221,7 @@ pub fn prompt(
     default: Option<usize>,
     firmware: bool,
     seconds: u32,
-) -> io::Result<Choice> {
+) -> io::Result<(Choice, Console)> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("no interactive console"));
     }
@@ -218,7 +229,7 @@ pub fn prompt(
     let mut input =
         std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?).into_raw_mode()?;
     let mut out = io::stdout();
-    let _console = Console;
+    let console = Console { restore: true };
     write!(out, "{}{}", screen::ToAlternateScreen, clear::All)?;
     // Serial consoles in the initrd often report a zero-sized window.
     let viewport = match termion::terminal_size()? {
@@ -236,7 +247,7 @@ pub fn prompt(
         let (remaining, tick) = if let Some(end) = deadline {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Ok(menu.timeout());
+                return Ok((menu.timeout(), console));
             }
             let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
             (Some(seconds), Some(end - Duration::from_secs(seconds - 1)))
@@ -269,7 +280,7 @@ pub fn prompt(
             if let Some(key) = decoder.push(byte)
                 && let Some(choice) = menu.key(key, page)
             {
-                return Ok(choice);
+                return Ok((choice, console));
             }
         }
     }

@@ -92,12 +92,18 @@ fn run() -> io::Result<()> {
     let default = efi
         .default_id()?
         .and_then(|id| entries.iter().position(|e| e.id == id));
-    match ui::prompt(&labels, default, efi.firmware_supported()?, settings.timeout)? {
-        ui::Choice::Continue => Ok(()),
-        ui::Choice::Reset => efi.clear_default(),
-        ui::Choice::Entry(index) => efi.boot(Some(entries[index].id), || settings.reboot_mode.request()),
-        ui::Choice::Firmware => efi.boot(None, || settings.reboot_mode.request()),
-    }
+    let (choice, console) =
+        ui::prompt(&labels, default, efi.firmware_supported()?, settings.timeout)?;
+    let target = match choice {
+        ui::Choice::Continue => return Ok(()),
+        ui::Choice::Reset => return efi.clear_default(),
+        ui::Choice::Entry(index) => Some(entries[index].id),
+        ui::Choice::Firmware => None,
+    };
+    efi.boot(target, || settings.reboot_mode.request())?;
+    // Reboot helpers can return before shutdown. Don't reveal the previous screen.
+    console.keep_screen();
+    Ok(())
 }
 
 fn main() {
