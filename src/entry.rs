@@ -2,7 +2,7 @@
 use std::{collections::HashMap, fs, thread, time::Duration};
 use uefi::proto::device_path::{
     DevicePath,
-    media::{HardDrive, PartitionSignature},
+    media::{FilePath, HardDrive, PartitionSignature},
 };
 
 pub struct Entry {
@@ -135,16 +135,52 @@ pub fn decode(id: u16, data: &[u8]) -> Option<Entry> {
 
 fn partition(path: &[u8]) -> Option<String> {
     let path: &DevicePath = path.try_into().ok()?;
-    let drive: &HardDrive = path.node_iter().find_map(|node| node.try_into().ok())?;
-    match drive.partition_signature() {
-        PartitionSignature::Guid(guid) => Some(guid.to_string()),
-        PartitionSignature::Mbr(signature) => Some(format!(
-            "{:08x}-{:02x}",
-            u32::from_le_bytes(signature),
-            drive.partition_number()
-        )),
-        PartitionSignature::None | PartitionSignature::Unknown { .. } => None,
-    }
+    path.instance_iter().find_map(|instance| {
+        let mut nodes = instance.node_iter();
+        let drive: &HardDrive = nodes.find_map(|node| node.try_into().ok())?;
+        // A loader path may span multiple null-terminated FilePath nodes.
+        let mut loader = Vec::new();
+        for node in nodes {
+            let file: &FilePath = node.try_into().ok()?;
+            loader.extend(file.path_name());
+            if loader.pop() != Some(0) {
+                return None;
+            }
+        }
+        if !is_fallback(&String::from_utf16(&loader).ok()?) {
+            return None;
+        }
+        match drive.partition_signature() {
+            PartitionSignature::Guid(guid) => Some(guid.to_string()),
+            PartitionSignature::Mbr(signature) => Some(format!(
+                "{:08x}-{:02x}",
+                u32::from_le_bytes(signature),
+                drive.partition_number()
+            )),
+            PartitionSignature::None | PartitionSignature::Unknown { .. } => None,
+        }
+    })
+}
+
+// UEFI 2.10 §3.5.1.1: default filenames for all supported architectures.
+fn is_fallback(loader: &str) -> bool {
+    let path = loader.replace('/', "\\").to_ascii_uppercase();
+    matches!(
+        path.strip_prefix(r"\EFI\BOOT\BOOT")
+            .and_then(|s| s.strip_suffix(".EFI")),
+        Some(
+            "IA32"
+                | "X64"
+                | "IA64"
+                | "ARM"
+                | "AA64"
+                | "RISCV32"
+                | "RISCV64"
+                | "RISCV128"
+                | "LOONGARCH32"
+                | "LOONGARCH64"
+        )
+    )
 }
 
 #[cfg(test)]
@@ -174,6 +210,38 @@ mod tests {
         assert!(decode(0, &option(9, &[])).is_none());
     }
 
+    fn file_node(name: &str) -> Vec<u8> {
+        let mut node = vec![4, 4];
+        node.extend((6 + 2 * name.encode_utf16().count() as u16).to_le_bytes());
+        node.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        node
+    }
+
+    #[test]
+    fn fallback_paths() {
+        for arch in [
+            "iA32",
+            "x64",
+            "ia64",
+            "aRm",
+            "aa64",
+            "rIScv32",
+            "risCv64",
+            "rIscv128",
+            "LOONGARCH32",
+            "loongarch64",
+        ] {
+            assert!(is_fallback(&format!("/EFI/Boot/boot{arch}.efi")));
+        }
+        for path in [
+            r"\EFI\vendor\BOOTX64.EFI",
+            r"\EFI\BOOT\BOOTOTHER.EFI",
+            r"\EFI\BOOT\BOOTX64.EFI.bak",
+        ] {
+            assert!(!is_fallback(path));
+        }
+    }
+
     #[test]
     fn gpt_and_mbr_partition_names() {
         let mut node = [0u8; 42];
@@ -184,14 +252,27 @@ mod tests {
             "03020100-0504-0706-0809-0a0b0c0d0e0f".into(),
             "nvme1n1p1".into(),
         )]);
-        let path = ended(&[&[1, 1, 6, 0, 0, 0][..], &node].concat());
+        assert!(partition(&ended(&node)).is_none());
+        let vendor = ended(&[&node[..], &file_node(r"\EFI\Microsoft\Boot\bootmgfw.efi")].concat());
+        let mut ordinary = [decode(6, &option(1, &vendor)).unwrap()];
+        resolve_with(&mut ordinary, [Devices::new()]);
+        assert_eq!(ordinary[0].label, "雪");
+        let path = ended(
+            &[
+                &[1, 1, 6, 0, 0, 0][..],
+                &node,
+                &file_node(r"\EFI\BOOT\"),
+                &file_node("BOOTX64.EFI"),
+            ]
+            .concat(),
+        );
         let mut entries = [decode(7, &option(1, &path)).unwrap()];
         resolve_with(&mut entries, [Devices::new(), devices]);
         assert_eq!(entries[0].label, "雪 (/dev/nvme1n1p1)");
         node[41] = 1;
         assert!(partition(&node).is_none());
-        assert_eq!(partition(&ended(&node)).as_deref(), Some("03020100-0a"));
-        let mut missing = [decode(8, &option(1, &ended(&node))).unwrap()];
+        let path = ended(&[&node[..], &file_node("/efi/boot/bootaa64.efi")].concat());
+        let mut missing = [decode(8, &option(1, &path)).unwrap()];
         resolve_with(&mut missing, [Devices::new()]);
         assert_eq!(missing[0].label, "雪 (PARTUUID=03020100-0a)");
         node[2] = 0;
